@@ -258,6 +258,11 @@ describe("chat view", () => {
       renderChat(
         createProps({
           showThinking: true,
+          sessions: {
+            ...createSessions(),
+            count: 1,
+            sessions: [{ key: "main", kind: "direct", updatedAt: null, reasoningLevel: "medium" }],
+          },
           stream: {
             role: "assistant",
             content: [{ type: "thinking", thinking: "Reasoning:\nCalculating simple arithmetic" }],
@@ -273,6 +278,60 @@ describe("chat view", () => {
     expect(thinking?.textContent).toContain("Reasoning:");
     expect(thinking?.textContent).toContain("Calculating simple arithmetic");
     expect(container.querySelector(".chat-bubble.streaming")).not.toBeNull();
+  });
+
+  it("falls back to the chat thinking level for streaming reasoning when session metadata lags", () => {
+    const container = document.createElement("div");
+    render(
+      renderChat(
+        createProps({
+          showThinking: true,
+          thinkingLevel: "medium",
+          sessions: {
+            ...createSessions(),
+            count: 1,
+            sessions: [{ key: "main", kind: "direct", updatedAt: null }],
+          },
+          stream: {
+            role: "assistant",
+            content: [{ type: "thinking", thinking: "Reasoning:\nRecovered from chat state" }],
+            timestamp: 1,
+          },
+          streamStartedAt: 1,
+        }),
+      ),
+      container,
+    );
+
+    const thinking = container.querySelector(".chat-thinking");
+    expect(thinking?.textContent).toContain("Reasoning:");
+    expect(thinking?.textContent).toContain("Recovered from chat state");
+  });
+
+  it("hides streaming reasoning when showThinking is disabled", () => {
+    const container = document.createElement("div");
+    render(
+      renderChat(
+        createProps({
+          showThinking: false,
+          sessions: {
+            ...createSessions(),
+            count: 1,
+            sessions: [{ key: "main", kind: "direct", updatedAt: null, reasoningLevel: "medium" }],
+          },
+          stream: {
+            role: "assistant",
+            content: [{ type: "thinking", thinking: "Reasoning:\nShould stay hidden" }],
+            timestamp: 1,
+          },
+          streamStartedAt: 1,
+        }),
+      ),
+      container,
+    );
+
+    expect(container.querySelector(".chat-thinking")).toBeNull();
+    expect(container.textContent).not.toContain("Should stay hidden");
   });
 
   it("renders BTW side results outside transcript history", () => {
@@ -477,7 +536,7 @@ describe("chat view", () => {
     expect(container.textContent).not.toContain("190k / 200k");
   });
 
-  it("uses the assistant avatar URL for the welcome state when the identity avatar is only initials", () => {
+  it("uses the assistant avatar URL or bundled logo fallbacks", () => {
     const container = document.createElement("div");
     render(
       renderChat(
@@ -493,32 +552,7 @@ describe("chat view", () => {
     const welcomeImage = container.querySelector<HTMLImageElement>(".agent-chat__welcome > img");
     expect(welcomeImage).not.toBeNull();
     expect(welcomeImage?.getAttribute("src")).toBe("/avatar/main");
-  });
 
-  it("falls back to the bundled logo in the welcome state when the assistant avatar is not a URL", () => {
-    const container = document.createElement("div");
-    render(
-      renderChat(
-        createProps({
-          assistantName: "Assistant",
-          assistantAvatar: "A",
-          assistantAvatarUrl: null,
-        }),
-      ),
-      container,
-    );
-
-    const welcomeImage = container.querySelector<HTMLImageElement>(".agent-chat__welcome > img");
-    const logoImage = container.querySelector<HTMLImageElement>(
-      ".agent-chat__welcome .agent-chat__avatar--logo img",
-    );
-    expect(welcomeImage).toBeNull();
-    expect(logoImage).not.toBeNull();
-    expect(logoImage?.getAttribute("src")).toBe("favicon.svg");
-  });
-
-  it("keeps the welcome logo fallback under the mounted base path", () => {
-    const container = document.createElement("div");
     render(
       renderChat(
         createProps({
@@ -530,16 +564,17 @@ describe("chat view", () => {
       ),
       container,
     );
-
     const logoImage = container.querySelector<HTMLImageElement>(
       ".agent-chat__welcome .agent-chat__avatar--logo img",
     );
+    expect(container.querySelector<HTMLImageElement>(".agent-chat__welcome > img")).toBeNull();
     expect(logoImage).not.toBeNull();
-    expect(logoImage?.getAttribute("src")).toBe("/openclaw/favicon.svg");
-  });
+    expect(
+      container
+        .querySelector<HTMLImageElement>(".agent-chat__welcome .agent-chat__avatar--logo img")
+        ?.getAttribute("src"),
+    ).toBe("/openclaw/favicon.svg");
 
-  it("keeps grouped assistant avatar fallbacks under the mounted base path", () => {
-    const container = document.createElement("div");
     render(
       renderChat(
         createProps({
@@ -558,7 +593,6 @@ describe("chat view", () => {
       ),
       container,
     );
-
     const groupedLogo = container.querySelector<HTMLImageElement>(
       ".chat-group.assistant .chat-avatar--logo",
     );

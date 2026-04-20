@@ -1122,7 +1122,9 @@ export function renderChat(props: ChatProps) {
   const isBusy = props.sending || props.stream !== null;
   const canAbort = Boolean(props.canAbort && props.onAbort);
   const activeSession = props.sessions?.sessions?.find((row) => row.key === props.sessionKey);
-  const reasoningLevel = activeSession?.reasoningLevel ?? "off";
+  // Session list metadata can lag behind the active chat state during streaming.
+  // Fall back to the chat-scoped thinking level before hiding live reasoning.
+  const reasoningLevel = activeSession?.reasoningLevel ?? props.thinkingLevel ?? "off";
   const showReasoning = props.showThinking && reasoningLevel !== "off";
   const assistantIdentity = {
     name: props.assistantName,
@@ -1248,6 +1250,7 @@ export function renderChat(props: ChatProps) {
               return renderStreamingGroup(
                 item.message ?? item.text,
                 item.startedAt,
+                showReasoning,
                 props.onOpenSidebar,
                 assistantIdentity,
                 props.basePath,

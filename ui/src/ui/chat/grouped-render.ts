@@ -129,6 +129,7 @@ function streamAssistantMessageFromValue(value: unknown): Record<string, unknown
 export function renderStreamingGroup(
   value: unknown,
   startedAt: number,
+  showReasoning: boolean,
   onOpenSidebar?: (content: SidebarContent) => void,
   assistant?: AssistantIdentity,
   basePath?: string,
@@ -151,7 +152,7 @@ export function renderStreamingGroup(
         ${renderGroupedMessage(
           message,
           `stream:${startedAt}`,
-          { isStreaming: true, showReasoning: true },
+          { isStreaming: true, showReasoning },
           onOpenSidebar,
         )}
         <div class="chat-group-footer">
