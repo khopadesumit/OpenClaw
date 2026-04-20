@@ -82,7 +82,7 @@ describe("ollama web search provider", () => {
     });
   });
 
-  it("uses the configured Ollama host and enables the plugin in config", () => {
+  it("defaults to Ollama Cloud and enables the plugin in config", () => {
     const provider = createOllamaWebSearchProvider();
     if (!provider.applySelectionConfig) {
       throw new Error("Expected applySelectionConfig to be defined");
@@ -104,10 +104,10 @@ describe("ollama web search provider", () => {
           },
         },
       }),
-    ).toBe("http://ollama.local:11434");
+    ).toBe("https://ollama.com");
   });
 
-  it("prefers the plugin web search base URL over the model provider host", () => {
+  it("prefers the plugin web search base URL over the cloud default", () => {
     expect(
       testing.resolveOllamaWebSearchBaseUrl(
         createOllamaConfigWithWebSearchBaseUrl("http://localhost:11434/v1"),
@@ -115,17 +115,18 @@ describe("ollama web search provider", () => {
     ).toBe("http://localhost:11434");
   });
 
-  it("falls back to the local Ollama host when the model provider uses ollama cloud", () => {
+  it("ignores models.providers.ollama.baseUrl for web search (routes to cloud)", () => {
+    // web_search is a cloud capability; the local daemon does not serve it.
     expect(
       testing.resolveOllamaWebSearchBaseUrl(
         createOllamaConfig({
-          baseUrl: "https://ollama.com",
+          baseUrl: "http://ollama.local:11434",
         }),
       ),
-    ).toBe("http://127.0.0.1:11434");
+    ).toBe("https://ollama.com");
   });
 
-  it("maps generic search args into the Ollama experimental search endpoint", async () => {
+  it("maps generic search args into the Ollama Cloud web_search endpoint", async () => {
     const release = vi.fn(async () => {});
     fetchWithSsrFGuardMock.mockResolvedValue({
       response: new Response(
@@ -148,7 +149,7 @@ describe("ollama web search provider", () => {
 
     const provider = createOllamaWebSearchProvider();
     const tool = provider.createTool({
-      config: createOllamaConfig(),
+      config: createOllamaConfig({ apiKey: "cloud-key" }),
     } as never);
     if (!tool) {
       throw new Error("Expected tool definition");
@@ -157,7 +158,7 @@ describe("ollama web search provider", () => {
 
     expect(fetchWithSsrFGuardMock).toHaveBeenCalledWith(
       expect.objectContaining({
-        url: "http://ollama.local:11434/api/experimental/web_search",
+        url: "https://ollama.com/api/web_search",
         auditContext: "ollama-web-search.search",
       }),
     );
@@ -190,15 +191,33 @@ describe("ollama web search provider", () => {
       release: vi.fn(async () => {}),
     });
 
-    await expect(runOllamaWebSearch({ query: "latest openclaw release" })).rejects.toThrow(
-      "ollama signin",
-    );
+    await expect(
+      runOllamaWebSearch({
+        config: createOllamaConfig({ apiKey: "cloud-key" }),
+        query: "latest openclaw release",
+      }),
+    ).rejects.toThrow("ollama signin");
   });
 
-  it("warns when Ollama is not reachable during setup without cancelling", async () => {
+  it("fails fast when Ollama Cloud is the target and no credential is configured", async () => {
+    const original = process.env.OLLAMA_API_KEY;
+    delete process.env.OLLAMA_API_KEY;
+    try {
+      await expect(
+        runOllamaWebSearch({ config: createOllamaConfig(), query: "q" }),
+      ).rejects.toThrow(/ollama signin|OLLAMA_API_KEY/);
+      expect(fetchWithSsrFGuardMock).not.toHaveBeenCalled();
+    } finally {
+      if (original !== undefined) {
+        process.env.OLLAMA_API_KEY = original;
+      }
+    }
+  });
+
+  it("warns when Ollama is not reachable during setup for custom self-hosted bases", async () => {
     fetchWithSsrFGuardMock.mockRejectedValueOnce(new Error("connect failed"));
 
-    const config = createOllamaConfig();
+    const config = createOllamaConfigWithWebSearchBaseUrl("http://localhost:11434");
     const { notes, prompter } = createSetupNotes();
 
     const next = await testing.warnOllamaWebSearchPrereqs({
@@ -235,25 +254,44 @@ describe("ollama web search provider", () => {
     }
   });
 
+  it("warns that queries go to Ollama Cloud during setup with the default base URL", async () => {
+    // Cloud default: setup emits the cloud-routing notice, skips daemon
+    // reachability, and then probes /api/me (200 here so no signin note).
+    fetchWithSsrFGuardMock.mockResolvedValueOnce({
+      response: new Response(JSON.stringify({ name: "user@example.com" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+      release: vi.fn(async () => {}),
+    });
+
+    const config = createOllamaConfig();
+    const { notes, prompter } = createSetupNotes();
+
+    await testing.warnOllamaWebSearchPrereqs({ config, prompter });
+
+    expect(notes).toEqual([
+      expect.objectContaining({
+        title: "Ollama Web Search (Cloud)",
+        message: expect.stringContaining("sends your search queries to Ollama Cloud"),
+      }),
+    ]);
+    expect(notes[0]?.message).toContain("https://ollama.com/api/web_search");
+  });
+
   it("warns when ollama signin is missing during setup without cancelling", async () => {
-    fetchWithSsrFGuardMock
-      .mockResolvedValueOnce({
-        response: new Response(JSON.stringify({ models: [] }), {
-          status: 200,
+    // First call: /api/me returns 401 (signin missing). Cloud default also
+    // triggers a preceding cloud-routing notice.
+    fetchWithSsrFGuardMock.mockResolvedValueOnce({
+      response: new Response(
+        JSON.stringify({ error: "not signed in", signin_url: "https://ollama.com/signin" }),
+        {
+          status: 401,
           headers: { "Content-Type": "application/json" },
-        }),
-        release: vi.fn(async () => {}),
-      })
-      .mockResolvedValueOnce({
-        response: new Response(
-          JSON.stringify({ error: "not signed in", signin_url: "https://ollama.com/signin" }),
-          {
-            status: 401,
-            headers: { "Content-Type": "application/json" },
-          },
-        ),
-        release: vi.fn(async () => {}),
-      });
+        },
+      ),
+      release: vi.fn(async () => {}),
+    });
 
     const config = createOllamaConfig();
     const { notes, prompter } = createSetupNotes();
@@ -265,11 +303,96 @@ describe("ollama web search provider", () => {
 
     expect(next).toBe(config);
     expect(notes).toEqual([
+      expect.objectContaining({ title: "Ollama Web Search (Cloud)" }),
       expect.objectContaining({
         title: "Ollama Web Search",
         message: expect.stringContaining("Ollama Web Search requires `ollama signin`."),
       }),
     ]);
-    expect(notes[0]?.message).toContain("https://ollama.com/signin");
+    expect(notes[1]?.message).toContain("https://ollama.com/signin");
+  });
+
+  it("attaches bearer auth only when the base URL is Ollama Cloud", async () => {
+    const release = vi.fn(async () => {});
+    const response = () =>
+      new Response(JSON.stringify({ results: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    fetchWithSsrFGuardMock.mockResolvedValue({ response: response(), release });
+
+    const original = process.env.OLLAMA_API_KEY;
+    process.env.OLLAMA_API_KEY = "secret-cloud-key";
+    try {
+      await runOllamaWebSearch({ config: createOllamaConfig(), query: "q" });
+      const cloudHeaders = (
+        fetchWithSsrFGuardMock.mock.calls[0]?.[0] as {
+          init?: { headers?: Record<string, string> };
+        }
+      ).init?.headers;
+      expect(cloudHeaders?.Authorization).toBe("Bearer secret-cloud-key");
+
+      fetchWithSsrFGuardMock.mockResolvedValue({ response: response(), release });
+      await runOllamaWebSearch({
+        config: createOllamaConfigWithWebSearchBaseUrl("https://proxy.example.com"),
+        query: "q",
+      });
+      const proxyHeaders = (
+        fetchWithSsrFGuardMock.mock.calls[1]?.[0] as {
+          init?: { headers?: Record<string, string> };
+        }
+      ).init?.headers;
+      expect(proxyHeaders?.Authorization).toBeUndefined();
+    } finally {
+      if (original === undefined) {
+        delete process.env.OLLAMA_API_KEY;
+      } else {
+        process.env.OLLAMA_API_KEY = original;
+      }
+    }
+  });
+
+  it("emits the cloud-routing notice for ollama.com variants (port, mixed case)", async () => {
+    fetchWithSsrFGuardMock.mockResolvedValue({
+      response: new Response(JSON.stringify({ name: "user@example.com" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+      release: vi.fn(async () => {}),
+    });
+
+    for (const variant of [
+      "https://ollama.com:443",
+      "https://OLLAMA.COM/",
+      "https://ollama.com/v1",
+    ]) {
+      const config = createOllamaConfigWithWebSearchBaseUrl(variant);
+      const { notes, prompter } = createSetupNotes();
+      await testing.warnOllamaWebSearchPrereqs({ config, prompter });
+      expect(notes[0]?.title).toBe("Ollama Web Search (Cloud)");
+    }
+  });
+
+  it("treats the user as signed in when a cloud API key is resolved", async () => {
+    // /api/me returns 200 when the preflight attaches the bearer token.
+    fetchWithSsrFGuardMock.mockResolvedValueOnce({
+      response: new Response(JSON.stringify({ name: "user@example.com" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+      release: vi.fn(async () => {}),
+    });
+
+    const config = createOllamaConfig({ apiKey: "resolved-cloud-key" });
+    const { notes, prompter } = createSetupNotes();
+
+    await testing.warnOllamaWebSearchPrereqs({ config, prompter });
+
+    // Only the cloud-routing notice; no signin-missing warning.
+    expect(notes.map((n) => n.title)).toEqual(["Ollama Web Search (Cloud)"]);
+    const call = fetchWithSsrFGuardMock.mock.calls[0]?.[0] as {
+      init?: { headers?: Record<string, string> };
+    };
+    expect(call.init?.headers?.Authorization).toBe("Bearer resolved-cloud-key");
   });
 });

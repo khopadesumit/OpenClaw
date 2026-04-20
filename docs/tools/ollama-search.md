@@ -10,14 +10,14 @@ title: "Ollama Web Search"
 # Ollama Web Search
 
 OpenClaw supports **Ollama Web Search** as a bundled `web_search` provider.
-It uses Ollama's experimental web-search API and returns structured results
-with titles, URLs, and snippets.
+It calls Ollama's Cloud web-search API and returns structured results with
+titles, URLs, and snippets.
 
-Unlike the Ollama model provider, this setup does not need an API key by
-default. It does require:
+Ollama Web Search is a cloud capability; the local Ollama daemon does not
+serve it. The provider requires:
 
-- an Ollama host that is reachable from OpenClaw
-- `ollama signin`
+- an Ollama account (free)
+- `ollama signin` (stores the API key OpenClaw reuses for the cloud call)
 
 ## Setup
 
@@ -46,7 +46,8 @@ default. It does require:
 </Steps>
 
 If you already use Ollama for models, Ollama Web Search reuses the same
-configured host.
+credential (`models.providers.ollama.apiKey` or `OLLAMA_API_KEY`) to call
+the cloud search endpoint.
 
 ## Config
 
@@ -62,37 +63,60 @@ configured host.
 }
 ```
 
-Optional Ollama host override:
+Optional web-search base URL override (for custom proxies that mirror the
+`/api/web_search` contract):
 
 ```json5
 {
-  models: {
-    providers: {
+  plugins: {
+    entries: {
       ollama: {
-        baseUrl: "http://ollama-host:11434",
+        config: {
+          webSearch: {
+            baseUrl: "https://my-proxy.example.com",
+          },
+        },
       },
     },
   },
 }
 ```
 
-If no explicit Ollama base URL is set, OpenClaw uses `http://127.0.0.1:11434`.
+If no override is set, OpenClaw calls `https://ollama.com/api/web_search`.
 
-If your Ollama host expects bearer auth, OpenClaw reuses
-`models.providers.ollama.apiKey` (or the matching env-backed provider auth)
-for web-search requests too.
+The web-search path uses a stricter SSRF policy than the local-daemon path:
+requests may only leave to the hostname you configured, and private / loopback
+/ link-local targets are refused even when the `baseUrl` resolves to them.
+Run your custom proxy on a publicly routable hostname; the local-daemon
+`models.providers.ollama.baseUrl` setting is unaffected by this policy.
+
+OpenClaw reads the API key from `models.providers.ollama.apiKey` or the
+`OLLAMA_API_KEY` environment variable. `ollama signin` writes this key for
+you on the local host.
+
+The Ollama API key is a cloud credential, so OpenClaw only attaches the
+`Authorization: Bearer <apiKey>` header when the web-search base URL is the
+canonical `https://ollama.com` host. Custom `webSearch.baseUrl` overrides
+(self-hosted proxies) never receive the Ollama API key; add any auth your
+proxy needs at the proxy layer.
+
+Because cloud routing is the default, OpenClaw also shows a one-line notice
+at setup time confirming that queries will be sent to
+`https://ollama.com/api/web_search`.
 
 ## Notes
 
-- No web-search-specific API key field is required for this provider.
-- If the Ollama host is auth-protected, OpenClaw reuses the normal Ollama
-  provider API key when present.
-- OpenClaw warns during setup if Ollama is unreachable or not signed in, but
-  it does not block selection.
+- No web-search-specific API key field is required; the provider reuses the
+  normal Ollama credential only when calling Ollama Cloud.
+- Setup probes `/api/me` using the resolved Ollama credential. If you have
+  `OLLAMA_API_KEY` (or `models.providers.ollama.apiKey`) set, OpenClaw will
+  treat you as signed in without requiring a local `ollama signin` artifact.
+- When Ollama Cloud is the target and no credential is configured,
+  `runOllamaWebSearch` fails fast with an actionable error before the
+  network round-trip.
 - Runtime auto-detect can fall back to Ollama Web Search when no higher-priority
   credentialed provider is configured.
-- The provider uses Ollama's experimental `/api/experimental/web_search`
-  endpoint.
+- The provider uses Ollama Cloud's `/api/web_search` endpoint.
 
 ## Related
 
