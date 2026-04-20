@@ -1,9 +1,13 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
 import { collectPluginsTrustFindings } from "./audit-extra.async.js";
+
+const { loadPluginManifestRegistryMock } = vi.hoisted(() => ({
+  loadPluginManifestRegistryMock: vi.fn(),
+}));
 
 /**
  * Mock listChannelPlugins to return a controlled set of bundled plugin IDs.
@@ -18,6 +22,10 @@ vi.mock("../channels/plugins/index.js", () => ({
   normalizeChannelId: () => null,
 }));
 
+vi.mock("../plugins/manifest-registry.js", () => ({
+  loadPluginManifestRegistry: (...args: unknown[]) => loadPluginManifestRegistryMock(...args),
+}));
+
 describe("security audit phantom allowlist detection", () => {
   let fixtureRoot = "";
   let caseId = 0;
@@ -30,6 +38,14 @@ describe("security audit phantom allowlist detection", () => {
 
   beforeAll(async () => {
     fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-security-phantom-"));
+  });
+
+  beforeEach(() => {
+    loadPluginManifestRegistryMock.mockReset();
+    loadPluginManifestRegistryMock.mockReturnValue({
+      plugins: [{ id: "bundled-channel-plugin" }, { id: "bundled-provider-plugin" }],
+      diagnostics: [],
+    });
   });
 
   afterAll(async () => {
@@ -50,6 +66,21 @@ describe("security audit phantom allowlist detection", () => {
       // Allowlist contains a bundled channel ID and an actually-installed plugin ID.
       // Neither should appear as a phantom entry.
       plugins: { allow: ["bundled-channel-plugin", "some-installed-plugin"] },
+    };
+
+    const findings = await collectPluginsTrustFindings({ cfg, stateDir });
+    const phantomFinding = findings.find((f) => f.checkId === "plugins.allow_phantom_entries");
+    expect(phantomFinding).toBeUndefined();
+  });
+
+  it("excludes bundled non-channel plugin IDs from phantom allowlist warnings", async () => {
+    const stateDir = await makeTmpDir("phantom-bundled-provider-excluded");
+    await fs.mkdir(path.join(stateDir, "extensions", "some-installed-plugin"), {
+      recursive: true,
+    });
+
+    const cfg: OpenClawConfig = {
+      plugins: { allow: ["bundled-provider-plugin", "some-installed-plugin"] },
     };
 
     const findings = await collectPluginsTrustFindings({ cfg, stateDir });
