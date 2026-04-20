@@ -129,10 +129,14 @@ const createQmdManagerMock = vi.mocked(QmdMemoryManager.create);
 type SearchManagerResult = Awaited<ReturnType<typeof getMemorySearchManager>>;
 type SearchManager = NonNullable<SearchManagerResult["manager"]>;
 
-function createQmdCfg(agentId: string): OpenClawConfig {
+function createQmdCfg(
+  agentId: string,
+  workspace: string = "/tmp/workspace",
+  qmd: Record<string, unknown> = {},
+): OpenClawConfig {
   return {
-    memory: { backend: "qmd", qmd: {} },
-    agents: { list: [{ id: agentId, default: true, workspace: "/tmp/workspace" }] },
+    memory: { backend: "qmd", qmd },
+    agents: { list: [{ id: agentId, default: true, workspace }] },
   };
 }
 
@@ -165,6 +169,16 @@ function requireManager(result: SearchManagerResult): SearchManager {
     throw new Error("manager missing");
   }
   return result.manager;
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 async function createFailedQmdSearchHarness(params: { agentId: string; errorMessage: string }) {
@@ -292,6 +306,139 @@ describe("getMemorySearchManager caching", () => {
 
     requireManager(first);
     requireManager(second);
+    expect(first.manager).toBe(second.manager);
+    expect(checkQmdBinaryAvailability).toHaveBeenCalledTimes(1);
+  });
+
+  it("dedupes concurrent full qmd manager creation for the same agent", async () => {
+    const agentId = "pending-qmd";
+    const cfg = createQmdCfg(agentId);
+    const createGate = createDeferred<Awaited<ReturnType<typeof QmdMemoryManager.create>>>();
+    createQmdManagerMock.mockImplementationOnce(async () => await createGate.promise);
+
+    const firstPromise = getMemorySearchManager({ cfg, agentId });
+    const secondPromise = getMemorySearchManager({ cfg, agentId });
+
+    createGate.resolve(
+      mockPrimary as unknown as Awaited<ReturnType<typeof QmdMemoryManager.create>>,
+    );
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+    requireManager(first);
+    requireManager(second);
+    expect(first.manager).toBe(second.manager);
+    expect(createQmdManagerMock).toHaveBeenCalledTimes(1);
+    expect(checkQmdBinaryAvailability).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reuse pending full qmd creation across different workspaces", async () => {
+    const agentId = "pending-qmd-workspace-reload";
+    const firstCfg = createQmdCfg(agentId, "/tmp/workspace-a");
+    const secondCfg = createQmdCfg(agentId, "/tmp/workspace-b");
+    const firstFallback = createManagerMock({
+      backend: "builtin",
+      provider: "openai",
+      model: "text-embedding-3-small",
+      requestedProvider: "openai",
+    });
+    const secondFallback = createManagerMock({
+      backend: "builtin",
+      provider: "openai",
+      model: "text-embedding-3-small",
+      requestedProvider: "openai",
+    });
+    const firstFallbackGate = createDeferred<typeof firstFallback>();
+
+    checkQmdBinaryAvailability.mockResolvedValue({
+      available: false,
+      error: "spawn qmd ENOENT",
+    });
+    mockMemoryIndexGet
+      .mockImplementationOnce(async () => await firstFallbackGate.promise)
+      .mockImplementationOnce(async () => secondFallback);
+
+    const firstPromise = getMemorySearchManager({ cfg: firstCfg, agentId });
+    await Promise.resolve();
+    const secondPromise = getMemorySearchManager({ cfg: secondCfg, agentId });
+
+    firstFallbackGate.resolve(firstFallback);
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+    expect(first.manager).toBe(firstFallback);
+    expect(second.manager).toBe(secondFallback);
+    expect(mockMemoryIndexGet).toHaveBeenCalledTimes(2);
+    expect(checkQmdBinaryAvailability).toHaveBeenNthCalledWith(1, {
+      command: "qmd",
+      env: process.env,
+      cwd: "/tmp/workspace-a",
+    });
+    expect(checkQmdBinaryAvailability).toHaveBeenNthCalledWith(2, {
+      command: "qmd",
+      env: process.env,
+      cwd: "/tmp/workspace-b",
+    });
+  });
+
+  it("does not reuse pending full qmd creation across different qmd configs", async () => {
+    const agentId = "pending-qmd-config-reload";
+    const firstCfg = createQmdCfg(agentId, "/tmp/workspace", { command: "qmd" });
+    const secondCfg = createQmdCfg(agentId, "/tmp/workspace", { command: "qmd-alt" });
+    const firstGate = createDeferred<Awaited<ReturnType<typeof QmdMemoryManager.create>>>();
+    const secondGate = createDeferred<Awaited<ReturnType<typeof QmdMemoryManager.create>>>();
+    createQmdManagerMock
+      .mockImplementationOnce(async () => await firstGate.promise)
+      .mockImplementationOnce(async () => await secondGate.promise);
+
+    const firstPromise = getMemorySearchManager({ cfg: firstCfg, agentId });
+    await Promise.resolve();
+    const secondPromise = getMemorySearchManager({ cfg: secondCfg, agentId });
+
+    firstGate.resolve(
+      mockPrimary as unknown as Awaited<ReturnType<typeof QmdMemoryManager.create>>,
+    );
+    secondGate.resolve(
+      mockPrimary as unknown as Awaited<ReturnType<typeof QmdMemoryManager.create>>,
+    );
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+    requireManager(first);
+    requireManager(second);
+    expect(createQmdManagerMock).toHaveBeenCalledTimes(2);
+    expect(checkQmdBinaryAvailability).toHaveBeenNthCalledWith(1, {
+      command: "qmd",
+      env: process.env,
+      cwd: "/tmp/workspace",
+    });
+    expect(checkQmdBinaryAvailability).toHaveBeenNthCalledWith(2, {
+      command: "qmd-alt",
+      env: process.env,
+      cwd: "/tmp/workspace",
+    });
+    expect(first.manager).not.toBe(second.manager);
+  });
+
+  it("reuses pending full qmd creation when raw cfg differs but qmd inputs match", async () => {
+    const agentId = "pending-qmd-unrelated-config";
+    const firstCfg = createQmdCfg(agentId);
+    const secondCfg = {
+      ...createQmdCfg(agentId),
+      session: { store: "/tmp/alternate-session-store.json" },
+    } as OpenClawConfig;
+    const createGate = createDeferred<Awaited<ReturnType<typeof QmdMemoryManager.create>>>();
+    createQmdManagerMock.mockImplementationOnce(async () => await createGate.promise);
+
+    const firstPromise = getMemorySearchManager({ cfg: firstCfg, agentId });
+    await Promise.resolve();
+    const secondPromise = getMemorySearchManager({ cfg: secondCfg, agentId });
+
+    createGate.resolve(
+      mockPrimary as unknown as Awaited<ReturnType<typeof QmdMemoryManager.create>>,
+    );
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+    requireManager(first);
+    requireManager(second);
+    expect(createQmdManagerMock).toHaveBeenCalledTimes(1);
     expect(first.manager).toBe(second.manager);
     expect(checkQmdBinaryAvailability).toHaveBeenCalledTimes(1);
   });
@@ -474,6 +621,33 @@ describe("getMemorySearchManager caching", () => {
 
     const second = await getMemorySearchManager({ cfg, agentId: "teardown-agent" });
     expect(second.manager).toBeTruthy();
+    expect(second.manager).not.toBe(firstManager);
+    expect(createQmdManagerMock.mock.calls).toHaveLength(2);
+  });
+
+  it("waits for pending full qmd manager creation during global teardown", async () => {
+    const agentId = "teardown-pending-qmd";
+    const cfg = createQmdCfg(agentId);
+    const createGate = createDeferred<Awaited<ReturnType<typeof QmdMemoryManager.create>>>();
+    createQmdManagerMock.mockImplementationOnce(async () => await createGate.promise);
+
+    const firstPromise = getMemorySearchManager({ cfg, agentId });
+    await Promise.resolve();
+
+    const closePromise = closeAllMemorySearchManagers();
+    await Promise.resolve();
+
+    createGate.resolve(
+      mockPrimary as unknown as Awaited<ReturnType<typeof QmdMemoryManager.create>>,
+    );
+
+    const first = await firstPromise;
+    const firstManager = requireManager(first);
+    await closePromise;
+
+    expect(mockPrimary.close).toHaveBeenCalledTimes(1);
+
+    const second = await getMemorySearchManager({ cfg, agentId });
     expect(second.manager).not.toBe(firstManager);
     expect(createQmdManagerMock.mock.calls).toHaveLength(2);
   });

@@ -17,8 +17,11 @@ import {
 } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
 
 const MEMORY_SEARCH_MANAGER_CACHE_KEY = Symbol.for("openclaw.memorySearchManagerCache");
+type Maybe<T> = T | null;
+
 type MemorySearchManagerCacheStore = {
   qmdManagerCache: Map<string, MemorySearchManager>;
+  pendingQmdManagerCreates: Map<string, Promise<Maybe<MemorySearchManager>>>;
 };
 
 function getMemorySearchManagerCacheStore(): MemorySearchManagerCacheStore {
@@ -27,12 +30,16 @@ function getMemorySearchManagerCacheStore(): MemorySearchManagerCacheStore {
     MEMORY_SEARCH_MANAGER_CACHE_KEY,
     () => ({
       qmdManagerCache: new Map<string, MemorySearchManager>(),
+      pendingQmdManagerCreates: new Map<string, Promise<Maybe<MemorySearchManager>>>(),
     }),
   );
 }
 
 const log = createSubsystemLogger("memory");
-const { qmdManagerCache: QMD_MANAGER_CACHE } = getMemorySearchManagerCacheStore();
+const {
+  qmdManagerCache: QMD_MANAGER_CACHE,
+  pendingQmdManagerCreates: PENDING_QMD_MANAGER_CREATES,
+} = getMemorySearchManagerCacheStore();
 let managerRuntimePromise: Promise<typeof import("../../manager-runtime.js")> | null = null;
 let qmdManagerModulePromise: Promise<typeof import("./qmd-manager.js")> | null = null;
 
@@ -47,7 +54,7 @@ function loadQmdManagerModule() {
 }
 
 export type MemorySearchManagerResult = {
-  manager: MemorySearchManager | null;
+  manager: Maybe<MemorySearchManager>;
   error?: string;
 };
 
@@ -58,8 +65,9 @@ export async function getMemorySearchManager(params: {
 }): Promise<MemorySearchManagerResult> {
   const resolved = resolveMemoryBackendConfig(params);
   if (resolved.backend === "qmd" && resolved.qmd) {
+    const qmdResolved = resolved.qmd;
     const statusOnly = params.purpose === "status";
-    const baseCacheKey = buildQmdCacheKey(params.agentId, resolved.qmd);
+    const baseCacheKey = buildQmdCacheKey(params.agentId, qmdResolved);
     const cacheKey = `${baseCacheKey}:${statusOnly ? "status" : "full"}`;
     const cached = QMD_MANAGER_CACHE.get(cacheKey);
     if (cached) {
@@ -76,36 +84,40 @@ export async function getMemorySearchManager(params: {
     }
 
     const workspaceDir = resolveAgentWorkspaceDir(params.cfg, params.agentId);
-    try {
-      await fs.mkdir(workspaceDir, { recursive: true });
-    } catch (err) {
-      log.warn(
-        `qmd workspace unavailable (${workspaceDir}); falling back to builtin: ${formatErrorMessage(err)}`,
-      );
-      return await getBuiltinMemorySearchManager(params);
-    }
+    const createQmdManager = async (
+      mode: "full" | "status",
+    ): Promise<Maybe<MemorySearchManager>> => {
+      try {
+        await fs.mkdir(workspaceDir, { recursive: true });
+      } catch (err) {
+        log.warn(
+          `qmd workspace unavailable (${workspaceDir}); falling back to builtin: ${formatErrorMessage(err)}`,
+        );
+        return null;
+      }
 
-    const qmdBinary = await checkQmdBinaryAvailability({
-      command: resolved.qmd.command,
-      env: process.env,
-      cwd: workspaceDir,
-    });
-    if (!qmdBinary.available) {
-      log.warn(
-        `qmd binary unavailable (${resolved.qmd.command}); falling back to builtin: ${qmdBinary.error ?? "unknown error"}`,
-      );
-    } else {
+      const qmdBinary = await checkQmdBinaryAvailability({
+        command: qmdResolved.command,
+        env: process.env,
+        cwd: workspaceDir,
+      });
+      if (!qmdBinary.available) {
+        log.warn(
+          `qmd binary unavailable (${qmdResolved.command}); falling back to builtin: ${qmdBinary.error ?? "unknown error"}`,
+        );
+        return null;
+      }
       try {
         const { QmdMemoryManager } = await loadQmdManagerModule();
         const primary = await QmdMemoryManager.create({
           cfg: params.cfg,
           agentId: params.agentId,
-          resolved,
-          mode: statusOnly ? "status" : "full",
+          resolved: { ...resolved, qmd: qmdResolved },
+          mode,
         });
         if (primary) {
-          if (statusOnly) {
-            return { manager: primary };
+          if (mode === "status") {
+            return primary;
           }
           const wrapper = new FallbackMemoryManager(
             {
@@ -120,13 +132,32 @@ export async function getMemorySearchManager(params: {
             },
           );
           QMD_MANAGER_CACHE.set(cacheKey, wrapper);
-          return { manager: wrapper };
+          return wrapper;
         }
       } catch (err) {
         const message = formatErrorMessage(err);
         log.warn(`qmd memory unavailable; falling back to builtin: ${message}`);
       }
+      return null;
+    };
+
+    if (!statusOnly) {
+      const pendingCreateKey = buildPendingQmdCreateKey(baseCacheKey, workspaceDir);
+      const pending = PENDING_QMD_MANAGER_CREATES.get(pendingCreateKey);
+      if (pending) {
+        const manager = await pending;
+        return manager ? { manager } : await getBuiltinMemorySearchManager(params);
+      }
+
+      const pendingCreate = createQmdManager("full").finally(() => {
+        PENDING_QMD_MANAGER_CREATES.delete(pendingCreateKey);
+      });
+      PENDING_QMD_MANAGER_CREATES.set(pendingCreateKey, pendingCreate);
+      const manager = await pendingCreate;
+      return manager ? { manager } : await getBuiltinMemorySearchManager(params);
     }
+    const manager = await createQmdManager("status");
+    return manager ? { manager } : await getBuiltinMemorySearchManager(params);
   }
 
   return await getBuiltinMemorySearchManager(params);
@@ -192,7 +223,10 @@ class BorrowedMemoryManager implements MemorySearchManager {
 }
 
 export async function closeAllMemorySearchManagers(): Promise<void> {
+  const pendingCreates = Array.from(PENDING_QMD_MANAGER_CREATES.values());
+  await Promise.allSettled(pendingCreates);
   const managers = Array.from(QMD_MANAGER_CACHE.values());
+  PENDING_QMD_MANAGER_CREATES.clear();
   QMD_MANAGER_CACHE.clear();
   for (const manager of managers) {
     try {
@@ -208,7 +242,7 @@ export async function closeAllMemorySearchManagers(): Promise<void> {
 }
 
 class FallbackMemoryManager implements MemorySearchManager {
-  private fallback: MemorySearchManager | null = null;
+  private fallback: Maybe<MemorySearchManager> = null;
   private primaryFailed = false;
   private lastError?: string;
   private cacheEvicted = false;
@@ -216,7 +250,7 @@ class FallbackMemoryManager implements MemorySearchManager {
   constructor(
     private readonly deps: {
       primary: MemorySearchManager;
-      fallbackFactory: () => Promise<MemorySearchManager | null>;
+      fallbackFactory: () => Promise<Maybe<MemorySearchManager>>;
     },
     private readonly onClose?: () => void,
   ) {}
@@ -329,11 +363,11 @@ class FallbackMemoryManager implements MemorySearchManager {
     this.evictCacheEntry();
   }
 
-  private async ensureFallback(): Promise<MemorySearchManager | null> {
+  private async ensureFallback(): Promise<Maybe<MemorySearchManager>> {
     if (this.fallback) {
       return this.fallback;
     }
-    let fallback: MemorySearchManager | null;
+    let fallback: Maybe<MemorySearchManager>;
     try {
       fallback = await this.deps.fallbackFactory();
       if (!fallback) {
@@ -362,4 +396,8 @@ function buildQmdCacheKey(agentId: string, config: ResolvedQmdConfig): string {
   // ResolvedQmdConfig is assembled in a stable field order in resolveMemoryBackendConfig.
   // Fast stringify avoids deep key-sorting overhead on this hot path.
   return `${agentId}:${JSON.stringify(config)}`;
+}
+
+function buildPendingQmdCreateKey(baseCacheKey: string, workspaceDir: string): string {
+  return `${baseCacheKey}:${workspaceDir}`;
 }
