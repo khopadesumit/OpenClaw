@@ -5,7 +5,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import { resolveDefaultAgentId } from "../agents/agent-scope.js";
+import { resolveAgentWorkspaceDir, resolveDefaultAgentId } from "../agents/agent-scope.js";
 import { resolveSandboxConfigForAgent } from "../agents/sandbox/config.js";
 import { SANDBOX_BROWSER_SECURITY_HASH_EPOCH } from "../agents/sandbox/constants.js";
 import { execDockerRaw, type ExecDockerRawResult } from "../agents/sandbox/docker.js";
@@ -26,6 +26,7 @@ import { resolveOAuthDir } from "../config/paths.js";
 import type { AgentToolsConfig } from "../config/types.tools.js";
 import { readInstalledPackageVersion } from "../infra/package-update-utils.js";
 import { normalizePluginId, normalizePluginsConfig } from "../plugins/config-state.js";
+import { loadPluginManifestRegistry } from "../plugins/manifest-registry.js";
 import { normalizeAgentId } from "../routing/session-key.js";
 import {
   normalizeOptionalLowercaseString,
@@ -689,35 +690,42 @@ export async function collectPluginsTrustFindings(params: {
     const allowConfigured = Array.isArray(allow) && allow.length > 0;
 
     if (allowConfigured) {
-      // Warn about allowlist entries that don't match any installed plugin ID.
+      // Warn about allowlist entries that don't match any discovered plugin ID.
       // An attacker could register a plugin with an allowlisted ID after the
-      // allowlist was created, exploiting the pre-approved entry.
-      // Exclude bundled channel plugin IDs (telegram, discord, etc.) from the
-      // phantom check — they are never in the extensions directory but are
-      // legitimate allowlist targets.
+      // allowlist was created, exploiting the pre-approved entry. Trust the
+      // full manifest registry here so bundled non-channel plugins (provider
+      // plugins like openai/google, ACP runtimes like acpx, etc.) do not
+      // trigger phantom warnings.
       const installedPluginIds = new Set(pluginDirs.map((dir) => path.basename(dir).toLowerCase()));
-      const bundledPluginIds = new Set(listChannelPlugins().map((p) => p.id.toLowerCase()));
+      const workspaceDir =
+        resolveAgentWorkspaceDir(params.cfg, resolveDefaultAgentId(params.cfg)) ?? undefined;
+      const knownPluginIds = new Set(
+        loadPluginManifestRegistry({
+          config: params.cfg,
+          workspaceDir,
+        }).plugins.map((plugin) => plugin.id.toLowerCase()),
+      );
       const phantomEntries = allow.filter((entry) => {
         if (typeof entry !== "string" || entry === "group:plugins") {
           return false;
         }
         const lower = entry.toLowerCase();
-        if (installedPluginIds.has(lower) || bundledPluginIds.has(lower)) {
+        if (installedPluginIds.has(lower) || knownPluginIds.has(lower)) {
           return false;
         }
         // Also resolve via plugin alias / legacy-ID normalization so that entries
         // like a provider ID or a renamed bundled plugin don't produce false-positive
         // phantom warnings. normalizePluginId maps aliases to their canonical ID.
         const canonicalId = normalizeOptionalLowercaseString(normalizePluginId(entry)) ?? "";
-        return !canonicalId || !bundledPluginIds.has(canonicalId);
+        return !canonicalId || !knownPluginIds.has(canonicalId);
       });
       if (phantomEntries.length > 0) {
         findings.push({
           checkId: "plugins.allow_phantom_entries",
           severity: "warn",
-          title: "plugins.allow contains entries with no matching installed plugin",
+          title: "plugins.allow contains entries with no matching known plugin",
           detail:
-            `The following plugins.allow entries do not correspond to any installed plugin: ${phantomEntries.join(", ")}.\n` +
+            `The following plugins.allow entries do not correspond to any known plugin: ${phantomEntries.join(", ")}.\n` +
             "Phantom entries could be exploited by registering a new plugin with an allowlisted ID.",
           remediation:
             "Remove unused entries from plugins.allow, or verify the expected plugins are installed.",
