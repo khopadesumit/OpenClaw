@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { promises as fs } from "node:fs";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { SessionsPatchParams } from "../gateway/protocol/schema/types.js";
 import type { SubagentLifecycleHookRunner } from "../plugins/hooks.js";
 import { isValidAgentId, normalizeAgentId, parseAgentSessionKey } from "../routing/session-key.js";
 import {
@@ -39,9 +40,11 @@ import {
   DEFAULT_SUBAGENT_MAX_SPAWN_DEPTH,
   buildSubagentSystemPrompt,
   callGateway,
+  deliveryContextFromSession,
   emitSessionLifecycleEvent,
   getGlobalHookRunner,
   loadConfig,
+  loadSessionEntry,
   mergeSessionEntry,
   mergeDeliveryContext,
   normalizeDeliveryContext,
@@ -460,14 +463,40 @@ export async function spawnSubagentDirect(
     };
   }
   const targetAgentId = requestedAgentId ? normalizeAgentId(requestedAgentId) : requesterAgentId;
+  // Backfill missing delivery routing fields from the parent session's stored
+  // deliveryContext. The tool-wiring layer (pi-tools / tool-resolution) sources
+  // ctx.agent{Channel,To,ThreadId,AccountId} from the current invocation's
+  // request, which can be empty for top-level-agent runs not driven by a direct
+  // inbound (e.g. a router awakened by an internal trigger). Without backfill
+  // the spawned child loses thread context and replies leak to the channel
+  // root. mergeDeliveryContext owns the channel-mismatch guard so we never
+  // cross to/threadId between unrelated channels.
+  const ctxDeliveryHint = normalizeDeliveryContext({
+    channel: ctx.agentChannel,
+    to: ctx.agentTo,
+    accountId: ctx.agentAccountId,
+    threadId: ctx.agentThreadId,
+  });
+  // Best-effort parent lookup; defensive against test harnesses or future
+  // callers that don't provide a writable session store.
+  let parentDelivery: DeliveryContext | undefined;
+  if (requesterInternalKey) {
+    try {
+      parentDelivery = deliveryContextFromSession(loadSessionEntry(requesterInternalKey).entry);
+    } catch {
+      parentDelivery = undefined;
+    }
+  }
+  const effectiveRequesterDelivery =
+    mergeDeliveryContext(ctxDeliveryHint, parentDelivery) ?? ctxDeliveryHint;
   const requesterOrigin = resolveRequesterOriginForChild({
     cfg,
     targetAgentId,
     requesterAgentId,
-    requesterChannel: ctx.agentChannel,
-    requesterAccountId: ctx.agentAccountId,
-    requesterTo: ctx.agentTo,
-    requesterThreadId: ctx.agentThreadId,
+    requesterChannel: effectiveRequesterDelivery?.channel ?? ctx.agentChannel,
+    requesterAccountId: effectiveRequesterDelivery?.accountId ?? ctx.agentAccountId,
+    requesterTo: effectiveRequesterDelivery?.to ?? ctx.agentTo,
+    requesterThreadId: effectiveRequesterDelivery?.threadId ?? ctx.agentThreadId,
     requesterGroupSpace: ctx.agentGroupSpace,
     requesterMemberRoleIds: ctx.agentMemberRoleIds,
   });
@@ -536,7 +565,9 @@ export async function spawnSubagentDirect(
     };
   }
   const { resolvedModel, thinkingOverride } = plan;
-  const patchChildSession = async (patch: Record<string, unknown>): Promise<string | undefined> => {
+  const patchChildSession = async (
+    patch: Omit<SessionsPatchParams, "key">,
+  ): Promise<string | undefined> => {
     try {
       await callSubagentGateway({
         method: "sessions.patch",
@@ -549,7 +580,7 @@ export async function spawnSubagentDirect(
     }
   };
 
-  const initialChildSessionPatch: Record<string, unknown> = {
+  const initialChildSessionPatch: Omit<SessionsPatchParams, "key"> = {
     spawnDepth: childDepth,
     subagentRole: childCapabilities.role === "main" ? null : childCapabilities.role,
     subagentControlScope: childCapabilities.controlScope,
