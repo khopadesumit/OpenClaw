@@ -187,6 +187,70 @@ describe("handleChatEvent", () => {
     expect(state.chatStream).toBe("Alpha");
   });
 
+  it("preserves streaming thinking when a later delta only carries text", () => {
+    const state = createState({
+      sessionKey: "main",
+      chatRunId: "run-1",
+      chatStream: {
+        role: "assistant",
+        content: [{ type: "thinking", thinking: "Reasoning:\nCalculating" }],
+        timestamp: 100,
+      },
+    });
+    const payload: ChatEventPayload = {
+      runId: "run-1",
+      sessionKey: "main",
+      state: "delta",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "42" }],
+        timestamp: 101,
+      },
+    };
+
+    expect(handleChatEvent(state, payload)).toBe("delta");
+    expect(state.chatStream).toEqual({
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "Reasoning:\nCalculating" },
+        { type: "text", text: "42" },
+      ],
+      timestamp: 100,
+    });
+  });
+
+  it("preserves streaming thinking when a later delta degrades to text-only fields", () => {
+    const state = createState({
+      sessionKey: "main",
+      chatRunId: "run-1",
+      chatStream: {
+        role: "assistant",
+        content: [{ type: "thinking", thinking: "Reasoning:\nCalculating" }],
+        timestamp: 100,
+      },
+    });
+    const payload: ChatEventPayload = {
+      runId: "run-1",
+      sessionKey: "main",
+      state: "delta",
+      message: {
+        role: "assistant",
+        text: "42",
+        timestamp: 101,
+      },
+    };
+
+    expect(handleChatEvent(state, payload)).toBe("delta");
+    expect(state.chatStream).toEqual({
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "Reasoning:\nCalculating" },
+        { type: "text", text: "42" },
+      ],
+      timestamp: 100,
+    });
+  });
+
   it("returns final for another run when payload has no message", () => {
     const state = createActiveStreamingState();
     const payload: ChatEventPayload = {

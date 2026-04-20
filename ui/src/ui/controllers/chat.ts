@@ -330,6 +330,49 @@ function buildStreamAssistantFallback(
   return isAssistantSilentReply(stream) ? null : stream;
 }
 
+function mergeStreamingAssistantMessage(
+  previous: string | Record<string, unknown> | null,
+  next: string | Record<string, unknown>,
+): string | Record<string, unknown> {
+  if (!previous || typeof previous === "string") {
+    return next;
+  }
+  if (typeof next === "string") {
+    const previousContent = Array.isArray(previous.content) ? previous.content : [];
+    const thinkingBlocks = previousContent.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) && typeof item === "object" && (item as { type?: unknown }).type === "thinking",
+    );
+    if (thinkingBlocks.length === 0) {
+      return next;
+    }
+    return {
+      ...previous,
+      content: [...thinkingBlocks, { type: "text", text: next }],
+    };
+  }
+
+  const previousContent = Array.isArray(previous.content) ? previous.content : [];
+  const nextContent = Array.isArray(next.content) ? next.content : [];
+  const nextHasThinking = nextContent.some(
+    (item) => Boolean(item) && typeof item === "object" && (item as { type?: unknown }).type === "thinking",
+  );
+  if (nextHasThinking) {
+    return next;
+  }
+  const previousThinking = previousContent.filter(
+    (item): item is Record<string, unknown> =>
+      Boolean(item) && typeof item === "object" && (item as { type?: unknown }).type === "thinking",
+  );
+  if (previousThinking.length === 0) {
+    return next;
+  }
+  return {
+    ...next,
+    content: [...previousThinking, ...nextContent],
+  };
+}
+
 export async function sendChatMessage(
   state: ChatState,
   message: string,
@@ -466,9 +509,9 @@ export function handleChatEvent(state: ChatState, payload?: ChatEventPayload) {
   if (payload.state === "delta") {
     const next = streamAssistantMessageFromValue(payload.message);
     if (typeof next === "string" && !isSilentReplyStream(next)) {
-      state.chatStream = next;
+      state.chatStream = mergeStreamingAssistantMessage(state.chatStream, next);
     } else if (next && typeof next === "object" && !isAssistantSilentReply(next)) {
-      state.chatStream = next;
+      state.chatStream = mergeStreamingAssistantMessage(state.chatStream, next);
     }
   } else if (payload.state === "final") {
     const finalMessage = normalizeFinalAssistantMessage(payload.message);
