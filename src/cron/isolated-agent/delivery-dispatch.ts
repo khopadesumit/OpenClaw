@@ -842,9 +842,11 @@ export async function dispatchCronDelivery(
     }
   }
 
+  // When delivery was not requested, return undefined for delivered/deliveryAttempted
+  // so that resolveDeliveryStatus can correctly return "not-requested" instead of "not-delivered"
   return {
-    delivered,
-    deliveryAttempted,
+    delivered: undefined,
+    deliveryAttempted: undefined,
     summary,
     outputText,
     synthesizedText,
