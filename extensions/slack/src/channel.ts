@@ -9,12 +9,10 @@ import {
 } from "openclaw/plugin-sdk/channel-config-helpers";
 import { createChatChannelPlugin } from "openclaw/plugin-sdk/channel-core";
 import { createPairingPrefixStripper } from "openclaw/plugin-sdk/channel-pairing";
-import { createOpenProviderConfiguredRouteWarningCollector } from "openclaw/plugin-sdk/channel-policy";
 import {
   createChannelDirectoryAdapter,
   createRuntimeDirectoryLiveAdapter,
 } from "openclaw/plugin-sdk/directory-runtime";
-import { buildPassiveProbedChannelStatusSummary } from "openclaw/plugin-sdk/extension-shared";
 import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
 import { resolveOutboundSendDep } from "openclaw/plugin-sdk/outbound-runtime";
 import {
@@ -27,7 +25,6 @@ import {
   createComputedAccountStatusAdapter,
   createDefaultChannelRuntimeState,
 } from "openclaw/plugin-sdk/status-helpers";
-import { resolveTargetsWithOptionalToken } from "openclaw/plugin-sdk/target-resolver-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/text-runtime";
 import {
   resolveDefaultSlackAccountId,
@@ -57,14 +54,10 @@ import {
   isSlackInteractiveRepliesEnabled,
 } from "./interactive-replies.js";
 import { SLACK_TEXT_LIMIT } from "./limits.js";
-import { slackOutbound } from "./outbound-adapter.js";
 import type { SlackProbe } from "./probe.js";
 import { resolveSlackReplyBlocks } from "./reply-blocks.js";
 import { getOptionalSlackRuntime, getSlackRuntime } from "./runtime.js";
-import { fetchSlackScopes } from "./scopes.js";
-import { collectSlackSecurityAuditFindings } from "./security-audit.js";
-import { slackSetupAdapter } from "./setup-core.js";
-import { slackSetupWizard } from "./setup-surface.js";
+import { createSlackSetupWizardProxy, slackSetupAdapter } from "./setup-core.js";
 import {
   createSlackPluginBase,
   isSlackPluginAccountConfigured,
@@ -73,6 +66,30 @@ import {
 } from "./shared.js";
 import { parseSlackTarget } from "./target-parsing.js";
 import { buildSlackThreadingToolContext } from "./threading-tool-context.js";
+
+// Defer loading the SDK runtime modules that back these helpers — they are
+// only needed inside async callbacks (security warnings, status diagnostics,
+// target resolution). Importing them eagerly pulls in large barrels at
+// `register()` time. See PERF-STARTUP-PLAN.md (Phase 2B) for context.
+const loadChannelPolicySdk = createLazyRuntimeModule(
+  () => import("openclaw/plugin-sdk/channel-policy"),
+);
+const loadExtensionSharedSdk = createLazyRuntimeModule(
+  () => import("openclaw/plugin-sdk/extension-shared"),
+);
+const loadTargetResolverRuntimeSdk = createLazyRuntimeModule(
+  () => import("openclaw/plugin-sdk/target-resolver-runtime"),
+);
+
+// Defer loading slack modules that are only needed during setup wizards,
+// diagnostic probes, security audits, or first outbound send. See
+// PERF-STARTUP-PLAN.md (Phase 2A) for context.
+const loadSlackSetupSurfaceModule = createLazyRuntimeModule(() => import("./setup-surface.js"));
+const loadSlackSecurityAuditModule = createLazyRuntimeModule(() => import("./security-audit.js"));
+const loadSlackScopesModule = createLazyRuntimeModule(() => import("./scopes.js"));
+const loadSlackOutboundAdapterModule = createLazyRuntimeModule(
+  () => import("./outbound-adapter.js"),
+);
 
 const resolveSlackDmPolicy = createScopedDmSecurityResolver<ResolvedSlackAccount>({
   channelKey: "slack",
@@ -260,9 +277,18 @@ async function resolveSlackOutboundSessionRoute(params: {
   };
 }
 
+// Local structural alias avoids eagerly importing the scopes module just for
+// the result type. Keep in sync with `SlackScopesResult` in ./scopes.ts.
+type SlackScopesResultShape = {
+  ok: boolean;
+  scopes?: string[];
+  source?: string;
+  error?: string;
+};
+
 function formatSlackScopeDiagnostic(params: {
   tokenType: "bot" | "user";
-  result: Awaited<ReturnType<typeof fetchSlackScopes>>;
+  result: SlackScopesResultShape;
 }) {
   const source = params.result.source ? ` (${params.result.source})` : "";
   const label = params.tokenType === "user" ? "User scopes" : "Bot scopes";
@@ -289,8 +315,26 @@ const resolveSlackAllowlistNames = createAccountScopedAllowlistNameResolver({
     (await loadSlackResolveUsersModule()).resolveSlackUserAllowlist({ token, entries }),
 });
 
-const collectSlackSecurityWarnings =
-  createOpenProviderConfiguredRouteWarningCollector<ResolvedSlackAccount>({
+// Build the warnings collector lazily on first invocation. The underlying
+// SDK helper pulls in `openclaw/plugin-sdk/channel-policy`, which we do not
+// want to load at register() time. Cache the resolved collector so we only
+// pay the import cost once.
+type SlackWarningsCollectorParams = {
+  account: ResolvedSlackAccount;
+  cfg: OpenClawConfig;
+};
+type SlackWarningsCollectorSync = (params: SlackWarningsCollectorParams) => string[];
+
+let cachedSlackSecurityWarningsCollector: SlackWarningsCollectorSync | undefined;
+
+async function resolveSlackSecurityWarningsCollector(): Promise<SlackWarningsCollectorSync> {
+  if (cachedSlackSecurityWarningsCollector) {
+    return cachedSlackSecurityWarningsCollector;
+  }
+  const channelPolicy = await loadChannelPolicySdk();
+  const collector = channelPolicy.createOpenProviderConfiguredRouteWarningCollector<
+    ResolvedSlackAccount
+  >({
     providerConfigPresent: (cfg) => cfg.channels?.slack !== undefined,
     resolveGroupPolicy: (account) => account.config.groupPolicy,
     resolveRouteAllowlistConfigured: (account) =>
@@ -307,7 +351,17 @@ const collectSlackSecurityWarnings =
       remediation:
         'Set channels.slack.groupPolicy="allowlist" and configure channels.slack.channels',
     },
-  });
+  }) as SlackWarningsCollectorSync;
+  cachedSlackSecurityWarningsCollector = collector;
+  return collector;
+}
+
+async function collectSlackSecurityWarnings(
+  params: SlackWarningsCollectorParams,
+): Promise<string[]> {
+  const collector = await resolveSlackSecurityWarningsCollector();
+  return collector(params);
+}
 
 export const slackPlugin: ChannelPlugin<ResolvedSlackAccount, SlackProbe> = createChatChannelPlugin<
   ResolvedSlackAccount,
@@ -315,7 +369,9 @@ export const slackPlugin: ChannelPlugin<ResolvedSlackAccount, SlackProbe> = crea
 >({
   base: {
     ...createSlackPluginBase({
-      setupWizard: slackSetupWizard,
+      // Lazy-load setup-surface.ts (and its heavy `setup-runtime` SDK barrel)
+      // only when an `openclaw setup` flow actually invokes the wizard.
+      setupWizard: createSlackSetupWizardProxy(loadSlackSetupSurfaceModule),
       setup: slackSetupAdapter,
     }),
     allowlist: {
@@ -401,6 +457,7 @@ export const slackPlugin: ChannelPlugin<ResolvedSlackAccount, SlackProbe> = crea
           note,
         });
         const account = resolveSlackAccount({ cfg, accountId });
+        const { resolveTargetsWithOptionalToken } = await loadTargetResolverRuntimeSdk();
         if (kind === "group") {
           return resolveTargetsWithOptionalToken({
             token:
@@ -440,11 +497,13 @@ export const slackPlugin: ChannelPlugin<ResolvedSlackAccount, SlackProbe> = crea
     }),
     status: createComputedAccountStatusAdapter<ResolvedSlackAccount, SlackProbe>({
       defaultRuntime: createDefaultChannelRuntimeState(DEFAULT_ACCOUNT_ID),
-      buildChannelSummary: ({ snapshot }) =>
-        buildPassiveProbedChannelStatusSummary(snapshot, {
+      buildChannelSummary: async ({ snapshot }) => {
+        const { buildPassiveProbedChannelStatusSummary } = await loadExtensionSharedSdk();
+        return buildPassiveProbedChannelStatusSummary(snapshot, {
           botTokenSource: snapshot.botTokenSource ?? "none",
           appTokenSource: snapshot.appTokenSource ?? "none",
-        }),
+        });
+      },
       probeAccount: async ({ account, timeoutMs }) => {
         const token = account.botToken?.trim();
         if (!token) {
@@ -469,7 +528,8 @@ export const slackPlugin: ChannelPlugin<ResolvedSlackAccount, SlackProbe> = crea
         const details: Record<string, unknown> = {};
         const botToken = account.botToken?.trim();
         const userToken = account.config.userToken?.trim();
-        const botScopes = botToken
+        const { fetchSlackScopes } = await loadSlackScopesModule();
+        const botScopes: SlackScopesResultShape = botToken
           ? await fetchSlackScopes(botToken, timeoutMs)
           : { ok: false, error: "Slack bot token missing." };
         lines.push(formatSlackScopeDiagnostic({ tokenType: "bot", result: botScopes }));
@@ -557,7 +617,13 @@ export const slackPlugin: ChannelPlugin<ResolvedSlackAccount, SlackProbe> = crea
   security: {
     resolveDmPolicy: resolveSlackDmPolicy,
     collectWarnings: collectSlackSecurityWarnings,
-    collectAuditFindings: collectSlackSecurityAuditFindings,
+    // Lazy-load security-audit.ts on demand — it's only invoked by the
+    // doctor / security-audit surfaces and pulls in additional SDK runtime
+    // modules we don't want to load at register() time.
+    collectAuditFindings: async (params) => {
+      const { collectSlackSecurityAuditFindings } = await loadSlackSecurityAuditModule();
+      return await collectSlackSecurityAuditFindings(params);
+    },
   },
   threading: {
     scopedAccountReplyToMode: {
@@ -598,6 +664,10 @@ export const slackPlugin: ChannelPlugin<ResolvedSlackAccount, SlackProbe> = crea
           replyToId: ctx.replyToId,
           threadId: ctx.threadId,
         });
+        // Lazy-load outbound-adapter.ts only when the first outbound message
+        // is actually delivered. The adapter pulls in interactive/render and
+        // hook-runner SDK modules we don't need at register() time.
+        const { slackOutbound } = await loadSlackOutboundAdapterModule();
         return await slackOutbound.sendPayload!({
           ...ctx,
           deps: {
