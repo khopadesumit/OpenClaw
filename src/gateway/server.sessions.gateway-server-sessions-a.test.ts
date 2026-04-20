@@ -590,6 +590,7 @@ describe("gateway server sessions", () => {
 
   test("sessions.create can start the first agent turn from an initial task", async () => {
     await createSessionStoreDir();
+    testState.agentsConfig = { list: [{ id: "main", default: true }, { id: "ops" }] };
     const { ws } = await openClient();
 
     const created = await rpcReq<{
