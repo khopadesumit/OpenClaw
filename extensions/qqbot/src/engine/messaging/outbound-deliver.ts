@@ -75,18 +75,6 @@ export interface DeliverDeps {
 /** Maximum text length for a single QQ Bot message. */
 export const TEXT_CHUNK_LIMIT = 5000;
 
-function normalizeOptionalString(value: unknown): string | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  return trimmed || undefined;
-}
-
-function normalizeLowercaseStringOrEmpty(value: unknown): string {
-  return normalizeOptionalString(value)?.toLowerCase() ?? "";
-}
-
 export interface DeliverEventContext {
   type: "c2c" | "guild" | "dm" | "group";
   senderId: string;
