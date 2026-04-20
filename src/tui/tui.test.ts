@@ -407,13 +407,13 @@ describe("resolveLocalAuthSpawnOptions", () => {
 });
 
 describe("resolveLocalAuthSpawnCwd", () => {
-  it("runs the packaged wrapper from the repo root", () => {
+  it("preserves the caller cwd for the packaged wrapper", () => {
     expect(
       resolveLocalAuthSpawnCwd({
         args: ["/repo/openclaw.mjs", "models", "auth", "login"],
         defaultCwd: "/worktree/subdir",
       }),
-    ).toBe("/repo");
+    ).toBe("/worktree/subdir");
   });
 
   it("runs the source fallback helper from the repo root", () => {

@@ -123,9 +123,6 @@ export function resolveLocalAuthSpawnCwd(params: {
     return defaultCwd;
   }
   const entryBase = path.basename(entryArg).toLowerCase();
-  if (entryBase === "openclaw.mjs") {
-    return path.dirname(entryArg);
-  }
   if (entryBase === "run-node.mjs") {
     return path.dirname(path.dirname(entryArg));
   }
