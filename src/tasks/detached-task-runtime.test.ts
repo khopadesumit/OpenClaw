@@ -7,6 +7,7 @@ import {
   failTaskRunByRunId,
   getDetachedTaskLifecycleRuntime,
   getDetachedTaskLifecycleRuntimeRegistration,
+  onBeforeMarkLost,
   registerDetachedTaskRuntime,
   recordTaskRunProgressByRunId,
   resetDetachedTaskLifecycleRuntimeForTests,
@@ -15,6 +16,24 @@ import {
   startTaskRunByRunId,
 } from "./detached-task-runtime.js";
 import type { TaskRecord } from "./task-registry.types.js";
+
+const { mockLogWarn } = vi.hoisted(() => ({
+  mockLogWarn: vi.fn(),
+}));
+vi.mock("../logging/subsystem.js", () => ({
+  createSubsystemLogger: () => ({
+    subsystem: "tasks/detached-runtime",
+    isEnabled: () => true,
+    trace: vi.fn(),
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: mockLogWarn,
+    error: vi.fn(),
+    fatal: vi.fn(),
+    raw: vi.fn(),
+    child: vi.fn(),
+  }),
+}));
 
 function createFakeTaskRecord(overrides?: Partial<TaskRecord>): TaskRecord {
   return {
@@ -36,6 +55,7 @@ function createFakeTaskRecord(overrides?: Partial<TaskRecord>): TaskRecord {
 describe("detached-task-runtime", () => {
   afterEach(() => {
     resetDetachedTaskLifecycleRuntimeForTests();
+    mockLogWarn.mockClear();
   });
 
   it("dispatches lifecycle operations through the installed runtime", async () => {
@@ -144,5 +164,65 @@ describe("detached-task-runtime", () => {
       runtime,
     });
     expect(getDetachedTaskLifecycleRuntime()).toBe(runtime);
+  });
+
+  describe("onBeforeMarkLost", () => {
+    it("returns recovered when hook returns recovered true", async () => {
+      const task = createFakeTaskRecord({ taskId: "task-recover", runtime: "subagent" });
+      setDetachedTaskLifecycleRuntime({
+        ...getDetachedTaskLifecycleRuntime(),
+        onBeforeMarkLost: vi.fn(() => ({ recovered: true })),
+      });
+      const result = await onBeforeMarkLost({
+        taskId: task.taskId,
+        runtime: task.runtime,
+        task,
+      });
+      expect(result).toEqual({ recovered: true });
+    });
+
+    it("returns not recovered when hook returns recovered false", async () => {
+      const task = createFakeTaskRecord({ taskId: "task-no-recover", runtime: "cron" });
+      setDetachedTaskLifecycleRuntime({
+        ...getDetachedTaskLifecycleRuntime(),
+        onBeforeMarkLost: vi.fn(() => ({ recovered: false })),
+      });
+      const result = await onBeforeMarkLost({
+        taskId: task.taskId,
+        runtime: task.runtime,
+        task,
+      });
+      expect(result).toEqual({ recovered: false });
+    });
+
+    it("returns not recovered when hook is not provided", async () => {
+      const task = createFakeTaskRecord({ taskId: "task-no-hook", runtime: "cli" });
+      const result = await onBeforeMarkLost({
+        taskId: task.taskId,
+        runtime: task.runtime,
+        task,
+      });
+      expect(result).toEqual({ recovered: false });
+    });
+
+    it("returns not recovered and logs warning when hook throws", async () => {
+      const task = createFakeTaskRecord({ taskId: "task-throw", runtime: "acp" });
+      setDetachedTaskLifecycleRuntime({
+        ...getDetachedTaskLifecycleRuntime(),
+        onBeforeMarkLost: vi.fn(() => {
+          throw new Error("plugin crashed");
+        }),
+      });
+      const result = await onBeforeMarkLost({
+        taskId: task.taskId,
+        runtime: task.runtime,
+        task,
+      });
+      expect(result).toEqual({ recovered: false });
+      expect(mockLogWarn).toHaveBeenCalledWith(
+        "onBeforeMarkLost hook threw, proceeding with markTaskLost",
+        expect.objectContaining({ taskId: "task-throw", runtime: "acp" }),
+      );
+    });
   });
 });
