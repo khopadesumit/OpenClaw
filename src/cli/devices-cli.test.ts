@@ -441,7 +441,9 @@ describe("devices cli local fallback", () => {
 
   it("falls back to local pairing list when gateway returns a scope upgrade message on loopback", async () => {
     callGateway.mockRejectedValueOnce(
-      new Error("scope upgrade pending approval (requestId: req-123)"),
+      new Error(
+        "device scope upgrade requires approval (approved: operator.read; requested: operator.admin, operator.read)",
+      ),
     );
     listDevicePairing.mockResolvedValueOnce({
       pending: [{ requestId: "req-1", deviceId: "device-1", publicKey: "pk", ts: 1 }],
